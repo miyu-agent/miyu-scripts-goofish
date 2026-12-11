@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # Display name: Goofish
 # 显示名称：闲鱼
-# Description: Search Goofish (闲鱼) second-hand listings without login, or watch a keyword for new listings; a search drives a headless browser and takes 10-40 s.
-# 描述：免登录搜闲鱼二手：价格、成色、地区、想要人数和链接；也能盯住一个关键词看有没有新上的。
+# Description: Search Goofish (闲鱼) second-hand listings with a logged-in browser session, or watch a keyword for new listings; a search drives a headless browser and takes 10-40 s.
+# 描述：用已登录的浏览器会话搜闲鱼二手：价格、成色、地区、想要人数和链接；也能盯住一个关键词看有没有新上的。
 # Timeout: 300
 # Clicall: yes
 # Parameters:
@@ -21,6 +21,10 @@
 The search page signs its API calls with tokens a plain HTTP client cannot
 reproduce (fresh signatures from outside the page are refused with RGV587), so
 search drives a headless Chromium and captures the page's own API responses.
+Goofish now refuses anonymous search sessions (FAIL_SYS_SESSION_EXPIRED): the
+browser needs a logged-in session — log in in a real browser, search manually
+once from the home page, and import that browser's goofish/taobao cookies
+into the saved session (see README).
 A watch (monitor-init) stores that captured request; monitor-query replays it
 byte for byte over urllib, which works for a while without a browser.
 
@@ -44,7 +48,9 @@ SEARCH_API = "mtop.taobao.idlemtopsearch.pc.search"
 APP_KEY = "34839810"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-SESSION_TTL = 25 * 60
+# 登录 session 的 cookie 活得比 _m_h5_tk 久得多（后者页面一加载就续期），
+# 按周算而不是按分钟，免得隔一会儿回来又变回匿名被拒（FAIL_SYS_SESSION_EXPIRED）。
+SESSION_TTL = 7 * 24 * 60 * 60
 FIRST_PAGE_WAIT = 40
 NEXT_PAGE_WAIT = 12
 BUDGET = 240  # seconds of browser work before giving up on further pages
@@ -204,6 +210,7 @@ def browser_search(keyword, pages):
                                   timezone_id="Asia/Shanghai", storage_state=state)
         page = ctx.new_page()
         pending = {}
+        rets = {}
 
         def on_request(req):
             if SEARCH_API + "/1.0" not in req.url:
@@ -232,31 +239,76 @@ def browser_search(keyword, pages):
                     payloads[number] = json.loads(text)
                 except ValueError:
                     pass
+            else:
+                try:
+                    rets[number] = (json.loads(text).get("ret") or [""])[0]
+                except (ValueError, TypeError, AttributeError):
+                    pass
 
         page.on("request", on_request)
         page.on("response", on_response)
-        progress("打开闲鱼搜索页")
+
+        def close_modals():
+            for sel in (".login-pop-close", "[class*='closeIconBg']", ".ant-modal-close"):
+                try:
+                    loc = page.locator(sel)
+                    if loc.count() and loc.first.is_visible():
+                        loc.first.click(timeout=2000)
+                        return
+                except Exception:
+                    pass
+            try:
+                page.evaluate("""() => document.querySelectorAll(
+                    '.login-pop-close, [class*="closeIconBg"], .ant-modal-close'
+                ).forEach(e => { try { e.click(); } catch (_) {} })""")
+            except Exception:
+                pass
+
+        def search_box():
+            box = page.locator("input[class*='search-input']").first
+            return box if box.count() else page.locator("input").first
+
+        # 先从首页像真人一样手动搜一次：首页会下发并续期完整会话 cookie，
+        # 直接跳搜索页常被判 Session过期（FAIL_SYS_SESSION_EXPIRED）或风控。
+        progress("从首页手动搜索")
         try:
-            page.goto("https://www.goofish.com/search?q=" + urllib.parse.quote(keyword),
-                      timeout=60000, wait_until="domcontentloaded")
-        except Exception as exc:
-            browser.close()
-            raise Fail(f"打不开闲鱼：{str(exc).splitlines()[0][:200]}", "检查网络后重试")
+            page.goto("https://www.goofish.com/", timeout=60000, wait_until="domcontentloaded")
+            page.wait_for_timeout(3000)
+            close_modals()
+            page.wait_for_timeout(800)
+            box = search_box()
+            if box.count():
+                try:
+                    box.click(timeout=5000)
+                    box.press_sequentially(keyword, delay=50)
+                except Exception:
+                    box.fill(keyword, timeout=3000)
+                box.press("Enter")
+                for _ in range(16):
+                    if 1 in payloads or "/search?" in page.url:
+                        break
+                    page.wait_for_timeout(500)
+        except Exception:
+            pass
+
+        if "/search?" not in page.url and 1 not in payloads:
+            progress("打开闲鱼搜索页")
+            try:
+                page.goto("https://www.goofish.com/search?q=" + urllib.parse.quote(keyword),
+                          timeout=60000, wait_until="domcontentloaded")
+            except Exception as exc:
+                browser.close()
+                raise Fail(f"打不开闲鱼：{str(exc).splitlines()[0][:200]}", "检查网络后重试")
 
         # The first load usually trips risk control or a login popup; close it and search again.
         deadline = time.monotonic() + FIRST_PAGE_WAIT
         progress("等第一页结果（碰上风控弹窗会关掉重搜）")
         page.wait_for_timeout(2000)
         while 1 not in payloads and time.monotonic() < deadline:
+            close_modals()
             try:
-                close = page.locator(".login-pop-close")
-                if close.count() and close.first.is_visible():
-                    close.first.click(timeout=2000)
-            except Exception:
-                pass
-            try:
-                box = page.locator("input").first
-                box.fill(keyword)
+                box = search_box()
+                box.fill(keyword, timeout=3000)
                 box.press("Enter")
             except Exception:
                 pass
@@ -296,6 +348,13 @@ def browser_search(keyword, pages):
         browser.close()
 
     if 1 not in payloads:
+        ret = rets.get(1, "")
+        if "SESSION_EXPIRED" in ret:
+            raise Fail("闲鱼说 Session过期（FAIL_SYS_SESSION_EXPIRED）：当前会话没有有效登录态，搜索接口被拒（建议/热词等接口正常）",
+                       "先在浏览器打开闲鱼扫码登录（可能要求刷脸），登录后在首页手动搜一次，再把该浏览器里 goofish/taobao 的 cookie 会话导入本工具的 session.json 后重试")
+        if "RGV587" in ret or "USER_VALIDATE" in ret or "ILLEGAL_ACCESS" in ret:
+            raise Fail(f"闲鱼风控拦下了这次搜索（{ret[:60]}）",
+                       "等几分钟再试；也可以先在浏览器里打开闲鱼手动搜一次/过滑块，让会话热起来再重试")
         raise Fail("闲鱼的风控拦下了这次搜索（RGV587「被挤爆啦」），或者没等到结果",
                    "等 3 分钟左右再试；连着失败的话换个时段")
     total = (payloads[1].get("data", {}).get("resultInfo", {})
@@ -537,7 +596,8 @@ def do_doctor(args):
         session = read_json(session_path())
         if session:
             age = int(time.time() - session.get("saved_at", 0))
-            check("浏览器会话", True, f"{age // 60} 分钟前存的" + ("（已过期，下次搜索重建）" if age > SESSION_TTL else ""))
+            when = f"{age // 86400} 天前存的" if age >= 86400 else f"{age // 60} 分钟前存的"
+            check("浏览器会话", True, when + ("（已过期，下次搜索重建）" if age > SESSION_TTL else ""))
         else:
             check("浏览器会话", True, "还没有，第一次搜索后建")
     persistent = bool(state_dir())
